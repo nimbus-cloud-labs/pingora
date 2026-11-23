@@ -114,12 +114,12 @@ use subrequest::{BodyMode, Ctx as SubrequestCtx};
 pub use proxy_cache::range_filter::{range_header_filter, MultiRangeInfo, RangeType};
 #[cfg(feature = "http3")]
 pub use proxy_h3::{
-    DownstreamHttpVersion, Http3AcceptedStream, Http3BridgeStats, Http3ClientIdentity,
-    Http3CompatibilityReport, Http3DownstreamRequest, Http3DownstreamSession, Http3Negotiation,
-    Http3PhaseCompatibility, Http3ProxyBridge, Http3ResponseWriter, Http3RetryAction,
-    Http3RetryClassifier, Http3RetryContext, Http3RetryDecision, Http3RetryPolicy,
-    Http3UpstreamBodyChunk, Http3UpstreamExecutor, Http3UpstreamOutcome, Http3UpstreamRequest,
-    Http3UpstreamResponse, SelectedHttpUpstream,
+    DownstreamHttpVersion, Http3AcceptedStream, Http3BridgeStats, Http3ClientCa,
+    Http3ClientCaSelector, Http3ClientIdentity, Http3CompatibilityReport, Http3DownstreamRequest,
+    Http3DownstreamSession, Http3Negotiation, Http3PhaseCompatibility, Http3ProxyBridge,
+    Http3ResponseWriter, Http3RetryAction, Http3RetryClassifier, Http3RetryContext,
+    Http3RetryDecision, Http3RetryPolicy, Http3UpstreamBodyChunk, Http3UpstreamExecutor,
+    Http3UpstreamOutcome, Http3UpstreamRequest, Http3UpstreamResponse, SelectedHttpUpstream,
 };
 pub use proxy_purge::PurgeStatus;
 pub use proxy_trait::{FailToProxy, ProxyHttp, ProxyWarnLogContext};
@@ -220,7 +220,7 @@ where
     pub threads: Option<usize>,
     runtime_opts_override: Option<RuntimeOptsOverride>,
     #[cfg(feature = "http3")]
-    http3_listeners: Vec<(QuicListenerConfig, Option<std::path::PathBuf>)>,
+    http3_listeners: Vec<(QuicListenerConfig, Option<Http3ClientCaSelector>)>,
     #[cfg(feature = "connection_filter")]
     connection_filter: Arc<dyn ConnectionFilter>,
 }
@@ -2060,10 +2060,31 @@ where
         config: QuicListenerConfig,
         client_ca: impl AsRef<std::path::Path>,
     ) -> Result<()> {
+        let pem = std::fs::read(client_ca.as_ref()).map_err(|error| {
+            Error::because(TLSHandshakeFailure, "reading HTTP/3 client trust", error)
+        })?;
+        let roots = Http3ClientCa::from_pem(&pem)?;
+        self.add_http3_with_client_auth_selector(config, Arc::new(move |_| Some(roots.clone())))
+    }
+
+    /// Add an HTTP/3 listener with client authentication selected for each TLS handshake.
+    ///
+    /// The selector runs on the QUIC worker and should return prevalidated roots without
+    /// blocking on I/O. Returning no roots leaves client authentication disabled for that SNI.
+    /// Clients may omit their certificate even when roots are configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint or server credentials are invalid.
+    #[cfg(feature = "http3")]
+    pub fn add_http3_with_client_auth_selector(
+        &mut self,
+        config: QuicListenerConfig,
+        select_ca: Http3ClientCaSelector,
+    ) -> Result<()> {
         config.validate()?;
-        proxy_h3::client_auth_hooks(&config, client_ca.as_ref())?;
-        self.http3_listeners
-            .push((config, Some(client_ca.as_ref().to_owned())));
+        proxy_h3::client_auth_hooks(&config, select_ca.clone())?;
+        self.http3_listeners.push((config, Some(select_ca)));
         Ok(())
     }
 
@@ -2071,7 +2092,7 @@ where
     async fn run_http3_endpoint(
         app_logic: Arc<HttpProxy<SV, C>>,
         config: QuicListenerConfig,
-        client_ca: Option<std::path::PathBuf>,
+        select_ca: Option<Http3ClientCaSelector>,
         shutdown: ShutdownWatch,
     ) {
         use futures::StreamExt;
@@ -2085,9 +2106,9 @@ where
         use tokio_quiche::quic::QuicCommand;
         use tokio_quiche::settings::{ConnectionParams, QuicSettings, TlsCertificatePaths};
 
-        let hooks = match client_ca
-            .as_deref()
-            .map(|ca| proxy_h3::client_auth_hooks(&config, ca))
+        let client_auth_enabled = select_ca.is_some();
+        let hooks = match select_ca
+            .map(|select| proxy_h3::client_auth_hooks(&config, select))
             .transpose()
         {
             Ok(hooks) => hooks.unwrap_or_default(),
@@ -2099,7 +2120,6 @@ where
                 return;
             }
         };
-        let client_auth_enabled = client_ca.is_some();
 
         let local_addr = *config
             .listen_addr

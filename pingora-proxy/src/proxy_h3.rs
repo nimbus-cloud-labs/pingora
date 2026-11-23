@@ -377,7 +377,47 @@ pub struct Http3ClientIdentity {
     pub server_name: Option<String>,
     /// Original verified leaf in DER format, when the client presented a certificate.
     pub certificate: Option<Vec<u8>>,
+    /// Whether the TLS policy requested a certificate for this connection.
+    pub certificate_requested: bool,
 }
+
+/// Prevalidated client trust roots for an HTTP/3 TLS handshake.
+#[derive(Clone)]
+pub struct Http3ClientCa(boring::x509::store::X509Store);
+
+impl Http3ClientCa {
+    /// Loads client trust roots from a PEM bundle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a TLS configuration error for an invalid or empty bundle.
+    pub fn from_pem(pem: &[u8]) -> Result<Self> {
+        let roots = (|| -> std::result::Result<_, boring::error::ErrorStack> {
+            let mut store = boring::x509::store::X509StoreBuilder::new()?;
+            let certificates = boring::x509::X509::stack_from_pem(pem)?;
+            if certificates.is_empty() {
+                return Ok(None);
+            }
+            for certificate in certificates {
+                store.add_cert(certificate)?;
+            }
+            Ok(Some(Self(store.build())))
+        })()
+        .map_err(|error| {
+            Error::because(
+                ErrorType::TLSHandshakeFailure,
+                "loading HTTP/3 client trust",
+                error,
+            )
+        })?;
+        roots.ok_or_else(|| {
+            Error::explain(ErrorType::TLSHandshakeFailure, "empty HTTP/3 client trust")
+        })
+    }
+}
+
+/// Selects optional HTTP/3 client trust roots for the SNI of each new TLS handshake.
+pub type Http3ClientCaSelector = Arc<dyn Fn(Option<&str>) -> Option<Http3ClientCa> + Send + Sync>;
 
 struct ClientAuthContext(Mutex<Option<boring::ssl::SslContextBuilder>>);
 
@@ -399,10 +439,11 @@ impl tokio_quiche::quic::ConnectionHook for ClientAuthContext {
 
 pub(crate) fn client_auth_hooks(
     config: &pingora_quic::QuicListenerConfig,
-    ca: &std::path::Path,
+    select_ca: Http3ClientCaSelector,
 ) -> Result<tokio_quiche::settings::Hooks> {
     use boring::ssl::{
-        SslContextBuilder, SslFiletype, SslMethod, SslOptions, SslSessionCacheMode, SslVerifyMode,
+        NameType, SelectCertError, SslContextBuilder, SslFiletype, SslMethod, SslOptions,
+        SslSessionCacheMode, SslVerifyMode,
     };
     let certificate = config
         .tls_certificate
@@ -419,8 +460,18 @@ pub(crate) fn client_auth_hooks(
         context.set_certificate_chain_file(&certificate.cert_path)?;
         context.set_private_key_file(&certificate.private_key_path, SslFiletype::PEM)?;
         context.check_private_key()?;
-        context.set_ca_file(ca)?;
-        context.set_verify(SslVerifyMode::PEER);
+        context.set_select_certificate_callback(move |mut hello| {
+            let roots = select_ca(hello.servername(NameType::HOST_NAME));
+            let ssl = hello.ssl_mut();
+            if let Some(roots) = roots {
+                ssl.set_verify_cert_store(roots.0)
+                    .map_err(|_| SelectCertError::ERROR)?;
+                ssl.set_verify(SslVerifyMode::PEER);
+            } else {
+                ssl.set_verify(SslVerifyMode::NONE);
+            }
+            Ok(())
+        });
         context.set_options(SslOptions::NO_TICKET);
         context.set_session_cache_mode(SslSessionCacheMode::OFF);
         Ok(context)
@@ -446,7 +497,8 @@ pub(crate) fn client_auth_digest(
     let server_name = conn.server_name().map(str::to_owned);
     let certificate = conn.peer_cert().map(<[u8]>::to_vec);
     let ssl = conn.as_mut();
-    if certificate.is_some() && ssl.verify_result().is_err() {
+    let certificate_requested = ssl.verify_mode().contains(boring::ssl::SslVerifyMode::PEER);
+    if certificate.is_some() && (!certificate_requested || ssl.verify_result().is_err()) {
         return None;
     }
     let fingerprint = certificate
@@ -459,6 +511,7 @@ pub(crate) fn client_auth_digest(
             Http3ClientIdentity {
                 server_name,
                 certificate,
+                certificate_requested,
             },
         ),
     )
@@ -1619,7 +1672,7 @@ mod tests {
 
     #[tokio::test]
     async fn optional_http3_client_auth_exposes_only_verified_leaf() {
-        use crate::{Http3ClientIdentity, HttpProxy, ProxyHttp};
+        use crate::{Http3ClientCa, Http3ClientIdentity, HttpProxy, ProxyHttp};
         use boring::asn1::Asn1Time;
         use boring::hash::MessageDigest;
         use boring::pkey::{PKey, Private};
@@ -1627,7 +1680,7 @@ mod tests {
         use boring::x509::{extension, X509Name, X509Ref, X509};
         use pingora_error::Result;
         use pingora_quic::{QuicCertificateKind, QuicListenerConfig, QuicTlsCertificate};
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         fn identity(
             name: &str,
@@ -1701,6 +1754,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(identity.server_name.as_deref(), Some("localhost"));
                 let status = if let Some(certificate) = &identity.certificate {
+                    assert!(identity.certificate_requested);
                     assert_eq!(*certificate, self.expected_certificate);
                     200
                 } else {
@@ -1729,8 +1783,7 @@ mod tests {
         let (untrusted_ca, untrusted_key) = identity("untrusted client CA", None);
         let (untrusted_client, untrusted_client_key) =
             identity("untrusted client", Some((&untrusted_ca, &untrusted_key)));
-        let ca_path = files.path().join("client-ca.pem");
-        std::fs::write(&ca_path, ca.to_pem().unwrap()).unwrap();
+        let client_ca = Http3ClientCa::from_pem(&ca.to_pem().unwrap()).unwrap();
         let client_tls = |name: &str, certificate: &X509, key: &PKey<Private>| {
             let cert_path = files.path().join(format!("{name}.pem"));
             let key_path = files.path().join(format!("{name}.key"));
@@ -1764,15 +1817,26 @@ mod tests {
         let mut proxy = HttpProxy::new(filter, Arc::default());
         proxy.handle_init_modules();
         let (_shutdown, watch) = tokio::sync::watch::channel(false);
+        let enabled = Arc::new(AtomicBool::new(false));
+        let selected = enabled.clone();
         let server = tokio::spawn(crate::HttpProxyService::run_http3_endpoint(
             Arc::new(proxy),
             config,
-            Some(ca_path),
+            Some(Arc::new(move |sni| {
+                (sni == Some("localhost") && selected.load(Ordering::Acquire))
+                    .then(|| client_ca.clone())
+            })),
             watch,
         ));
-        let executor = Http3UpstreamExecutor::new();
         let peer = upstream_peer(addr.port());
-        for (credential, expected) in [(None, 401), (Some(trusted), 200), (Some(untrusted), 0)] {
+        for (protect, credential, expected) in [
+            (false, Some(trusted.clone()), 401),
+            (true, None, 401),
+            (true, Some(trusted), 200),
+            (true, Some(untrusted), 0),
+        ] {
+            enabled.store(protect, Ordering::Release);
+            let executor = Http3UpstreamExecutor::new();
             let connector = executor
                 .connector_config(&peer)
                 .with_client_certificate(credential);
@@ -1793,7 +1857,7 @@ mod tests {
                 assert_eq!(result.unwrap().response_header.status.as_u16(), expected);
             }
         }
-        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
         server.abort();
     }
 
