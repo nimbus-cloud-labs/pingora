@@ -783,12 +783,17 @@ where
             .logging(&mut session, error.as_deref(), ctx)
             .await;
 
+        let failed = error.is_some();
         if let Some(e) = error {
             session.downstream_session.on_proxy_failure(e);
         }
 
         if session.downstream_session.is_subrequest() {
-            let _ = session.downstream_session.finish().await;
+            // On failure the H3 bridge must see the registered error on channel
+            // closure. Finishing here would turn a partial body into a clean FIN.
+            if !failed || session.req_header().version != http::Version::HTTP_3 {
+                let _ = session.downstream_session.finish().await;
+            }
             return None;
         }
 

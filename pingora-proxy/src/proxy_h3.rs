@@ -2649,6 +2649,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn downstream_h3_does_not_finish_after_upstream_body_failure() {
+        struct CloseDelimitedProxy(std::net::SocketAddr);
+
+        #[async_trait::async_trait]
+        impl crate::ProxyHttp for CloseDelimitedProxy {
+            type CTX = ();
+
+            fn new_ctx(&self) {}
+
+            async fn upstream_peer(
+                &self,
+                _: &mut crate::Session,
+                _: &mut (),
+            ) -> pingora_error::Result<Box<HttpPeer>> {
+                Ok(Box::new(HttpPeer::new(self.0, false, String::new())))
+            }
+
+            async fn response_filter(
+                &self,
+                _: &mut crate::Session,
+                headers: &mut ResponseHeader,
+                _: &mut (),
+            ) -> pingora_error::Result<()> {
+                // A streaming encoder removes the incoming Content-Length in the same way.
+                headers.remove_header("content-length");
+                Ok(())
+            }
+        }
+
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(error) => panic!("failed to start HTTP/1 origin: {error}"),
+        };
+        let address = listener.local_addr().unwrap();
+        let origin = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\nabc")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let (body_tx, body_rx) = mpsc::channel(1);
+        drop(body_tx);
+        let (response_tx, mut response_rx) = mpsc::channel(8);
+        let request = Http3ProxyBridge::new()
+            .accept_incoming_headers(
+                downstream_session(),
+                IncomingH3Headers {
+                    dgram_flow: None,
+                    stream_id: 0,
+                    headers: vec![
+                        H3Header::new(b":method", b"GET"),
+                        H3Header::new(b":path", b"/"),
+                        H3Header::new(b":authority", b"localhost"),
+                    ],
+                    send: PollSender::new(response_tx),
+                    recv: body_rx,
+                    read_fin: true,
+                    h3_audit_stats: Arc::new(H3AuditStats::new(0)),
+                },
+            )
+            .unwrap();
+        let mut proxy = crate::HttpProxy::new(CloseDelimitedProxy(address), Arc::default());
+        proxy.handle_init_modules();
+        let (_shutdown, watch) = tokio::sync::watch::channel(false);
+        let result =
+            super::proxy_downstream_http3_request(Arc::new(proxy), request, &watch, None).await;
+        origin.await.unwrap();
+        let frames = collect_response_frames(&mut response_rx).await;
+        assert!(matches!(frames.first(), Some(OutboundFrame::Headers(_, _))));
+        assert!(result.is_err());
+        assert!(!frames
+            .iter()
+            .any(|frame| matches!(frame, OutboundFrame::Body(_, true))));
+    }
+
+    #[tokio::test]
     async fn mixed_mode_h3_downstream_to_h1_upstream() {
         let origin_addr = match spawn_http1_origin().await {
             Ok(addr) => addr,

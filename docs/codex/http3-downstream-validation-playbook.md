@@ -92,6 +92,16 @@ Record:
 - response body correctness
 - any handshake or transport warnings
 
+### Interrupted origin response
+
+[Implemented] An upstream error after the response headers have been sent
+terminates an incomplete HTTP/3 stream with an error. Check this by having
+the origin advertise a fixed Content-Length, write a prefix and close the
+connection. Repeat with downstream compression enabled so the client sees
+a response without Content-Length. Both transfers should report a stream
+error. Also check a complete response by comparing its decoded body with
+the expected bytes.
+
 ### Run 2: `h3i`
 
 Purpose:
