@@ -1286,7 +1286,12 @@ impl Http3ProxyBridge {
         transport: QuicDownstreamSession,
         incoming_headers: IncomingH3Headers,
     ) -> Result<Http3DownstreamRequest> {
-        let request_header = self.build_request_from_h3_headers(&incoming_headers.headers)?;
+        let mut request_header = self.build_request_from_h3_headers(&incoming_headers.headers)?;
+        if incoming_headers.read_fin && !request_header.headers.contains_key(header::CONTENT_LENGTH)
+        {
+            // Preserve the known empty body across HTTP/1-style subrequest framing.
+            request_header.insert_header(header::CONTENT_LENGTH, "0")?;
+        }
         let stream_id = incoming_headers.stream_id;
         let flow_key = transport.flow_key.clone();
 
@@ -2265,6 +2270,10 @@ mod tests {
             "example.com"
         );
         assert!(!request.request_trailers_supported);
+        assert!(!request
+            .request_header
+            .headers
+            .contains_key(http::header::CONTENT_LENGTH));
 
         let mut body = request.body_reader.take().unwrap();
         let first = body.recv_chunk().await.unwrap().unwrap();
@@ -2686,8 +2695,16 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let origin = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 1024];
-            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let headers = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            assert!(headers.contains("\r\ncontent-length: 0\r\n"));
+            assert!(!headers.contains("\r\ntransfer-encoding:"));
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\nabc")
                 .await

@@ -79,6 +79,8 @@ Current downstream compatibility is intentionally conservative:
 - generic request and response phases remain reusable
 - HTTP/1.x `Connection` and `Upgrade` semantics are rejected for HTTP/3 requests
 - downstream request bodies are surfaced as explicit HTTP/3 body chunks
+- a FIN received with the request headers preserves an empty body as
+  `Content-Length: 0` when the request has no explicit length
 - zero-length application body writes do not emit an HTTP/1.x terminal chunk;
   the explicit finish operation emits it once, keeping reused upstream connections
   correctly framed
