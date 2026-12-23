@@ -377,6 +377,9 @@ pub struct Http3ClientIdentity {
     pub server_name: Option<String>,
     /// Original verified leaf in DER format, when the client presented a certificate.
     pub certificate: Option<Vec<u8>>,
+    /// DER certificates presented by the authenticated client, leaf first.
+    /// The peer may omit the trust anchor.
+    pub certificate_chain: Vec<Vec<u8>>,
     /// Whether the TLS policy requested a certificate for this connection.
     pub certificate_requested: bool,
 }
@@ -496,6 +499,12 @@ pub(crate) fn client_auth_digest(
     }
     let server_name = conn.server_name().map(str::to_owned);
     let certificate = conn.peer_cert().map(<[u8]>::to_vec);
+    let certificate_chain = conn
+        .peer_cert_chain()
+        .unwrap_or_default()
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect();
     let ssl = conn.as_mut();
     let certificate_requested = ssl.verify_mode().contains(boring::ssl::SslVerifyMode::PEER);
     if certificate.is_some() && (!certificate_requested || ssl.verify_result().is_err()) {
@@ -511,6 +520,7 @@ pub(crate) fn client_auth_digest(
             Http3ClientIdentity {
                 server_name,
                 certificate,
+                certificate_chain,
                 certificate_requested,
             },
         ),
@@ -1676,7 +1686,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn optional_http3_client_auth_exposes_only_verified_leaf() {
+    async fn optional_http3_client_auth_exposes_verified_peer_chain() {
         use crate::{Http3ClientCa, Http3ClientIdentity, HttpProxy, ProxyHttp};
         use boring::asn1::Asn1Time;
         use boring::hash::MessageDigest;
@@ -1690,6 +1700,7 @@ mod tests {
         fn identity(
             name: &str,
             issuer: Option<(&X509Ref, &PKey<Private>)>,
+            ca: bool,
         ) -> (X509, PKey<Private>) {
             let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
             let mut subject = X509Name::builder().unwrap();
@@ -1707,7 +1718,7 @@ mod tests {
                 .unwrap();
             cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
                 .unwrap();
-            if issuer.is_some() {
+            if !ca {
                 cert.append_extension(
                     &extension::ExtendedKeyUsage::new()
                         .client_auth()
@@ -1734,7 +1745,7 @@ mod tests {
         }
 
         struct IdentityProxy {
-            expected_certificate: Vec<u8>,
+            expected_chain: Vec<Vec<u8>>,
             requests: Arc<AtomicUsize>,
         }
         #[async_trait::async_trait]
@@ -1760,9 +1771,11 @@ mod tests {
                 assert_eq!(identity.server_name.as_deref(), Some("localhost"));
                 let status = if let Some(certificate) = &identity.certificate {
                     assert!(identity.certificate_requested);
-                    assert_eq!(*certificate, self.expected_certificate);
+                    assert_eq!(*certificate, self.expected_chain[0]);
+                    assert_eq!(identity.certificate_chain, self.expected_chain);
                     200
                 } else {
+                    assert!(identity.certificate_chain.is_empty());
                     401
                 };
                 if status == 200 {
@@ -1783,16 +1796,29 @@ mod tests {
         }
 
         let files = tempfile::tempdir().unwrap();
-        let (ca, ca_key) = identity("test client CA", None);
-        let (client, client_key) = identity("test client", Some((&ca, &ca_key)));
-        let (untrusted_ca, untrusted_key) = identity("untrusted client CA", None);
-        let (untrusted_client, untrusted_client_key) =
-            identity("untrusted client", Some((&untrusted_ca, &untrusted_key)));
+        let (ca, ca_key) = identity("test client CA", None, true);
+        let (intermediate, intermediate_key) =
+            identity("test intermediate", Some((&ca, &ca_key)), true);
+        let (client, client_key) = identity(
+            "test client",
+            Some((&intermediate, &intermediate_key)),
+            false,
+        );
+        let (untrusted_ca, untrusted_key) = identity("untrusted client CA", None, true);
+        let (untrusted_client, untrusted_client_key) = identity(
+            "untrusted client",
+            Some((&untrusted_ca, &untrusted_key)),
+            false,
+        );
         let client_ca = Http3ClientCa::from_pem(&ca.to_pem().unwrap()).unwrap();
-        let client_tls = |name: &str, certificate: &X509, key: &PKey<Private>| {
+        let client_tls = |name: &str, certificates: &[&X509], key: &PKey<Private>| {
             let cert_path = files.path().join(format!("{name}.pem"));
             let key_path = files.path().join(format!("{name}.key"));
-            std::fs::write(&cert_path, certificate.to_pem().unwrap()).unwrap();
+            let chain: Vec<u8> = certificates
+                .iter()
+                .flat_map(|certificate| certificate.to_pem().unwrap())
+                .collect();
+            std::fs::write(&cert_path, chain).unwrap();
             std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
             QuicTlsCertificate::new(
                 cert_path.to_str().unwrap(),
@@ -1800,8 +1826,8 @@ mod tests {
                 QuicCertificateKind::X509,
             )
         };
-        let trusted = client_tls("trusted", &client, &client_key);
-        let untrusted = client_tls("untrusted", &untrusted_client, &untrusted_client_key);
+        let trusted = client_tls("trusted", &[&client, &intermediate], &client_key);
+        let untrusted = client_tls("untrusted", &[&untrusted_client], &untrusted_client_key);
         let addr = {
             let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             socket.local_addr().unwrap()
@@ -1816,7 +1842,7 @@ mod tests {
             )));
         let requests = Arc::new(AtomicUsize::new(0));
         let filter = IdentityProxy {
-            expected_certificate: client.to_der().unwrap(),
+            expected_chain: vec![client.to_der().unwrap(), intermediate.to_der().unwrap()],
             requests: requests.clone(),
         };
         let mut proxy = HttpProxy::new(filter, Arc::default());

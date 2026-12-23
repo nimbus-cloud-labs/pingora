@@ -121,11 +121,12 @@ the handshake. Session resumption is disabled for these listeners.
 
 The request filter can read `pingora_proxy::Http3ClientIdentity` through
 `session.as_downstream().digest()`, then `ssl_digest.extension.get()`. The
-identity contains the authenticated connection's TLS server name and the
-original verified DER leaf, if a client certificate was supplied. The CA
-bundle applies to the entire UDP socket. Before using the certificate to
-authorize an HTTP request, check that the connection's TLS server name
-matches the requested authority and apply the hostname's authorization policy.
+identity contains the connection's TLS server name and the verified DER leaf
+and peer chain when the client supplies a certificate. `certificate_chain`
+contains the presented certificates in leaf-first order. The client can omit
+the trust anchor. Before authorizing a request, check that the TLS server name
+matches the requested authority. When routes use different trust stores,
+verify the peer chain with the selected route's trust store before forwarding.
 
 ## Upstream HTTP/3
 
